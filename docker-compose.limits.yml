@@ -58,16 +58,16 @@ services:
   ##############################################################################
 
   clickhouse:
-    mem_limit: ${CLICKHOUSE_MEM:-6g}
+    mem_limit: ${CLICKHOUSE_MEM:-5g}
     mem_reservation: 2g
-    cpus: ${CLICKHOUSE_CPUS:-4.0}
+    cpus: ${CLICKHOUSE_CPUS:-3.0}
     cpu_shares: 2048
     environment:
       # An absolute cap that overrides MAX_MEMORY_USAGE_RATIO in config.xml, so
       # it does not matter whether ClickHouse reads the cgroup limit or host RAM.
       # Keep it well under mem_limit: page cache, mark cache and merge buffers
-      # are not counted against this. 4 GiB under a 6g cap.
-      MAX_MEMORY_USAGE_BYTES: ${CLICKHOUSE_MAX_MEMORY_BYTES:-4294967296}
+      # are not counted against this. 3 GiB under a 5g cap.
+      MAX_MEMORY_USAGE_BYTES: ${CLICKHOUSE_MAX_MEMORY_BYTES:-3221225472}
     volumes:
       # Appended to the base mounts, not replacing them — ClickHouse merges every
       # file in config.d/. Verify with `docker compose config` that clickhouse
@@ -84,7 +84,7 @@ services:
     # .env.example ships a matching -Xmx1g.
     mem_limit: ${KAFKA_MEM:-2560m}
     mem_reservation: 1g
-    cpus: ${KAFKA_CPUS:-2.0}
+    cpus: ${KAFKA_CPUS:-1.5}
     cpu_shares: 1536
 
   postgres:
@@ -92,7 +92,7 @@ services:
     # clear shared_buffers + shm, not just shared_buffers.
     mem_limit: ${POSTGRES_MEM:-2g}
     mem_reservation: 512m
-    cpus: ${POSTGRES_CPUS:-2.0}
+    cpus: ${POSTGRES_CPUS:-1.5}
     cpu_shares: 1536
 
   redis:
@@ -130,7 +130,7 @@ services:
     # data through this process.
     mem_limit: ${SEAWEEDFS_MEM:-1g}
     mem_reservation: 256m
-    cpus: ${SEAWEEDFS_CPUS:-1.5}
+    cpus: ${SEAWEEDFS_CPUS:-1.0}
     cpu_shares: 768
 
   seaweedfs-tier:
@@ -146,12 +146,12 @@ services:
   web:
     mem_limit: ${WEB_MEM:-2560m}
     mem_reservation: 768m
-    cpus: ${WEB_CPUS:-3.0}
+    cpus: ${WEB_CPUS:-2.5}
     cpu_shares: 2048
     environment:
       # Memory scales with the worker count, so WEB_MEM and this must move
       # together — capping RAM without lowering workers converts slowness into
-      # OOM-kills. The default 3 matches sentry.conf.py:302, so on an 8-core
+      # OOM-kills. The default 3 matches sentry.conf.py:302, so on a 6-core
       # host this knob exists to turn workers DOWN on a smaller box (or up on a
       # bigger one), not to correct the shipped value.
       #
@@ -171,7 +171,7 @@ services:
   relay:
     mem_limit: ${RELAY_MEM:-1g}
     mem_reservation: 256m
-    cpus: ${RELAY_CPUS:-2.0}
+    cpus: ${RELAY_CPUS:-1.5}
     cpu_shares: 1536
 
   smtp:
@@ -186,7 +186,7 @@ services:
   snuba-api:
     mem_limit: ${SNUBA_API_MEM:-1g}
     mem_reservation: 256m
-    cpus: ${SNUBA_API_CPUS:-2.0}
+    cpus: ${SNUBA_API_CPUS:-1.5}
     cpu_shares: 1024
 
   symbolicator:
@@ -195,7 +195,7 @@ services:
     # is saturated.
     mem_limit: ${SYMBOLICATOR_MEM:-2g}
     mem_reservation: 256m
-    cpus: ${SYMBOLICATOR_CPUS:-3.0}
+    cpus: ${SYMBOLICATOR_CPUS:-2.5}
     cpu_shares: 1024
 
   symbolicator-cleanup: *tier_cron
@@ -210,7 +210,7 @@ services:
     # Scales with SENTRY_TASKWORKER_CONCURRENCY (.env). Raise both together.
     mem_limit: ${TASKWORKER_MEM:-2g}
     mem_reservation: 512m
-    cpus: ${TASKWORKER_CPUS:-2.0}
+    cpus: ${TASKWORKER_CPUS:-1.5}
     cpu_shares: 1024
 
   launchpad-taskworker:
@@ -251,7 +251,6 @@ services:
   transactions-consumer: *tier_sentry_consumer
   metrics-consumer: *tier_sentry_consumer
   generic-metrics-consumer: *tier_sentry_consumer
-  billing-metrics-consumer: *tier_sentry_consumer
   ingest-occurrences: *tier_sentry_consumer
   ingest-monitors: *tier_sentry_consumer
   ingest-feedback-events: *tier_sentry_consumer
@@ -274,10 +273,7 @@ services:
   snuba-replays-consumer: *tier_snuba_rust
   snuba-issue-occurrence-consumer: *tier_snuba_rust
   snuba-metrics-consumer: *tier_snuba_rust
-  snuba-generic-metrics-distributions-consumer: *tier_snuba_rust
-  snuba-generic-metrics-sets-consumer: *tier_snuba_rust
   snuba-generic-metrics-counters-consumer: *tier_snuba_rust
-  snuba-generic-metrics-gauges-consumer: *tier_snuba_rust
   snuba-profiling-profiles-consumer: *tier_snuba_rust
   snuba-profiling-functions-consumer: *tier_snuba_rust
   snuba-profiling-profile-chunks-consumer: *tier_snuba_rust
@@ -294,10 +290,7 @@ services:
   snuba-subscription-consumer-events: *tier_snuba_python
   snuba-subscription-consumer-transactions: *tier_snuba_python
   snuba-subscription-consumer-metrics: *tier_snuba_python
-  snuba-subscription-consumer-generic-metrics-distributions: *tier_snuba_python
-  snuba-subscription-consumer-generic-metrics-sets: *tier_snuba_python
   snuba-subscription-consumer-generic-metrics-counters: *tier_snuba_python
-  snuba-subscription-consumer-generic-metrics-gauges: *tier_snuba_python
   snuba-subscription-consumer-eap-items: *tier_snuba_python
 
   # Bulk deletes against the errors storage — same peak-vs-idle argument as

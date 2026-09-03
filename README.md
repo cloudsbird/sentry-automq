@@ -12,7 +12,8 @@ service changes. It keeps the same service name, so every component talks to
 `kafka:9092` unchanged.
 
 ```text
-based on: getsentry/self-hosted @ 07a0438 (2026-08-07)
+based on: getsentry/self-hosted 26.8.0 (2026-08-17) — service list and
+          consumer commands match that tag exactly, plus seaweedfs-tier
 changes:  kafka → automqinc/automq:1.7.2 (external S3/R2 only),
           seaweedfs cloud-tiered to R2 via seaweedfs-tier sidecar,
           volumes made non-external (no install script needed),
@@ -142,7 +143,7 @@ docker compose exec seaweedfs sh -c \
 ### feature-complete profile
 
 `.env.example` ships `COMPOSE_PROFILES=feature-complete`, which adds vroom,
-uptime-checker, launchpad and the transactions/metrics/spans consumers (~19
+uptime-checker, launchpad and the transactions/metrics/spans consumers (29
 extra containers). Drop it for a smaller stack.
 
 ## Resource limits
@@ -151,25 +152,36 @@ extra containers). Drop it for a smaller stack.
 It is merged automatically via `COMPOSE_FILE` in `.env`; delete that line to run
 with no limits at all.
 
-Defaults are sized for **8 vCPU / 28 GB** running `feature-complete`
-(65 containers). Be aware of the shape of that host:
+Defaults are sized for **6 vCPU / 24 GB** running `feature-complete`
+(58 containers). Be aware of the shape of that host:
 
-* At `feature-complete` the stack idles at roughly **20–21 GB**, leaving ~7 GB
-  of headroom on 28 GB for ClickHouse to burst into during queries and merges.
+* At `feature-complete` the stack idles at roughly **18–19 GB**, leaving ~5 GB
+  of headroom on 24 GB for ClickHouse to burst into during queries and merges.
 * Both `cpus` and `mem_limit` ceilings intentionally sum to more than the host
   has. They are ceilings, not reservations — the job is to stop one service
   monopolising the box, not to partition it. `cpu_shares` decides priority when
   the CPU is genuinely saturated.
 * Upstream's stated minimum is 4 CPU / 16 GB for the *default* profile;
-  `feature-complete` adds ~19 containers on top of that, so 8 cores is the
-  first size at which this profile is comfortable rather than merely possible.
+  `feature-complete` adds 29 containers on top of that. 6 cores handles it, but
+  CPU is still the tighter of the two resources — if the stack feels slow before
+  RAM is exhausted, add cores rather than memory.
 
-**Running on a smaller host?** On 4 vCPU / 24 GB the stack idles at nearly the
-full 24 GB and CPU becomes the binding constraint. Lower these together:
-`SENTRY_TASKWORKER_CONCURRENCY=2`, `LAUNCHPAD_TASKWORKER_CONCURRENCY=2`,
-`WEB_UWSGI_WORKERS=2` with `WEB_MEM=2g`, `CLICKHOUSE_MEM=5g` with
-`CLICKHOUSE_MAX_MEMORY_BYTES=3221225472`, and halve the `*_CPUS` ceilings.
-That brings steady state to roughly 17–18 GB.
+**Going smaller.** On 4 vCPU the stack still runs, but CPU becomes the binding
+constraint. Lower these together — each pairs a container cap with the
+in-process setting that drives it:
+
+```env
+SENTRY_TASKWORKER_CONCURRENCY=2   # with TASKWORKER_MEM=1536m
+LAUNCHPAD_TASKWORKER_CONCURRENCY=2
+WEB_UWSGI_WORKERS=2               # with WEB_MEM=2g
+CLICKHOUSE_MEM=4g                 # with CLICKHOUSE_MAX_MEMORY_BYTES=2147483648
+```
+
+and halve the `*_CPUS` ceilings. That brings steady state to roughly 16–17 GB.
+
+**Going bigger.** On 8 vCPU / 28 GB, raise `CLICKHOUSE_MEM=6g` with
+`CLICKHOUSE_MAX_MEMORY_BYTES=4294967296` and lift the `*_CPUS` ceilings
+proportionally — ClickHouse is the component that most repays extra headroom.
 
 **The numbers are estimates, not measurements.** Take a real baseline and set
 each limit to about 2× observed peak RSS:
@@ -220,9 +232,28 @@ docker run --rm automqinc/automq:1.7.2 /bin/bash -c "/opt/automq/kafka/bin/kafka
 
 ## Upgrading
 
-The stack tracks upstream's `nightly` images via the `*_IMAGE` vars in `.env`
-— `docker compose pull` + re-run `docker compose run --rm web upgrade` picks up
-Sentry releases. To track changes to the compose file itself, diff
+The `*_IMAGE` vars in `.env` are pinned to a **tagged release** (26.8.0), not
+`nightly`. Bump all eight to the same new tag together — a mixed set is not a
+combination upstream tests — then:
+
+```bash
+docker compose pull
+docker compose run --rm web upgrade
+docker compose up -d --wait
+```
+
+Read the [release notes](https://github.com/getsentry/self-hosted/releases)
+between your current tag and the target before upgrading: self-hosted regularly
+adds and *removes* containers, and a removal will leave orphans running until
+you reconcile both `docker-compose.yml` and `docker-compose.limits.yml`.
+
+> **Diff against the release tag, not `master`.** `master` carries unreleased
+> changes — as of 26.8.0 it had already bumped ClickHouse 25.3 → 25.8 and
+> removed `process-segments`. Adopting those would put you on a combination
+> upstream has not shipped, which is the same problem as tracking `nightly`.
+> Use `raw.githubusercontent.com/getsentry/self-hosted/<tag>/docker-compose.yml`.
+
+To track changes to the compose file itself, diff
 `docker-compose.yml` against
 [getsentry/self-hosted](https://github.com/getsentry/self-hosted) and carry
 forward this repo's own divergence: the `kafka` block, the `seaweedfs` cloud-tier
@@ -238,7 +269,7 @@ merge cleanly. It does need a new entry whenever upstream *adds* a service.
   in this compose and reports healthy.
 * Kafka protocol end-to-end: topic create, produce, consume (`__consumer_offsets`
   present) — the same calls Snuba's consumers and Sentry's producers make.
-* `docker compose config` validates the merged stack (65 services): every
+* `docker compose config` validates the merged stack (58 services): every
   service carries a `mem_limit`, ClickHouse keeps both `config.d` mounts, and
   `web`/`redis` keep their commands and healthchecks through the override.
 
