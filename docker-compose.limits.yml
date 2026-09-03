@@ -1,0 +1,307 @@
+# Resource limits for the Sentry stack — merged over docker-compose.yml via
+# COMPOSE_FILE in .env. Tuning only: nothing here changes topology, so
+# docker-compose.yml stays diffable against getsentry/self-hosted.
+#
+# Removing COMPOSE_FILE from .env reverts every limit at once.
+#
+# Two things to know before editing:
+#
+# 1. YAML anchors are file-scoped. *sentry_defaults and *snuba_defaults from
+#    docker-compose.yml are NOT visible here — the tier anchors below are
+#    defined fresh. Each service references a tier as its whole body rather
+#    than merging with <<:, so two anchors can never both carry a key and have
+#    one silently win.
+#
+# 2. These are top-level Compose Spec keys (mem_limit, cpus, cpu_shares), not
+#    deploy.resources. Both work outside Swarm, but deploy.reservations.cpus is
+#    inert there, and these map 1:1 onto docker run flags — so
+#    `docker inspect .HostConfig.Memory` verifies them unambiguously.
+#
+# mem_limit is a hard OOM-kill, not a soft target. The ceilings here sum to far
+# more than host RAM on purpose: nothing is pre-allocated, and the job of a
+# ceiling is to kill one runaway container rather than let the host OOM-killer
+# pick a victim at random. The number that must fit in RAM is steady-state
+# usage, which is managed by the heap/worker/concurrency settings in .env.
+
+################################################################################
+## Tier anchors — capped RAM, CPU weight only.
+##
+## No hard `cpus` on these: they idle most of the time, so a ceiling would
+## waste capacity, while cpu_shares still de-prioritises them against web and
+## clickhouse under contention. Shares only matter when the CPU is saturated.
+################################################################################
+
+# Sentry-image Python consumers. Each is a full Django process.
+x-tier-sentry-consumer: &tier_sentry_consumer
+  mem_limit: ${SENTRY_CONSUMER_MEM:-768m}
+  cpu_shares: 512
+
+# Snuba `rust-consumer` services — materially lighter than the Python ones.
+x-tier-snuba-rust: &tier_snuba_rust
+  mem_limit: ${SNUBA_RUST_MEM:-512m}
+  cpu_shares: 512
+
+# Snuba Python services: `subscriptions-scheduler-executor` and
+# `accepted-outcomes-consumer`.
+x-tier-snuba-python: &tier_snuba_python
+  mem_limit: ${SNUBA_PYTHON_MEM:-768m}
+  cpu_shares: 384
+
+# Periodic cleanup containers whose peak is their idle.
+x-tier-cron: &tier_cron
+  mem_limit: 512m
+  cpu_shares: 128
+
+services:
+  ##############################################################################
+  ## Datastores and brokers — hard caps.
+  ##############################################################################
+
+  clickhouse:
+    mem_limit: ${CLICKHOUSE_MEM:-6g}
+    mem_reservation: 2g
+    cpus: ${CLICKHOUSE_CPUS:-4.0}
+    cpu_shares: 2048
+    environment:
+      # An absolute cap that overrides MAX_MEMORY_USAGE_RATIO in config.xml, so
+      # it does not matter whether ClickHouse reads the cgroup limit or host RAM.
+      # Keep it well under mem_limit: page cache, mark cache and merge buffers
+      # are not counted against this. 4 GiB under a 6g cap.
+      MAX_MEMORY_USAGE_BYTES: ${CLICKHOUSE_MAX_MEMORY_BYTES:-4294967296}
+    volumes:
+      # Appended to the base mounts, not replacing them — ClickHouse merges every
+      # file in config.d/. Verify with `docker compose config` that clickhouse
+      # still shows sentry.xml as well.
+      - type: bind
+        read_only: true
+        source: ./clickhouse/memory.xml
+        target: /etc/clickhouse-server/config.d/memory.xml
+
+  kafka:
+    # This cap only holds if AUTOMQ_HEAP_OPTS comes down with it. The stock
+    # -Xmx2g plus -XX:MaxDirectMemorySize=1G plus metaspace and thread stacks is
+    # ~3.3 GB resident and will be OOM-killed during startup under this cap.
+    # .env.example ships a matching -Xmx1g.
+    mem_limit: ${KAFKA_MEM:-2560m}
+    mem_reservation: 1g
+    cpus: ${KAFKA_CPUS:-2.0}
+    cpu_shares: 1536
+
+  postgres:
+    # shm_size: 256m in the base file is charged to this cgroup, so this must
+    # clear shared_buffers + shm, not just shared_buffers.
+    mem_limit: ${POSTGRES_MEM:-2g}
+    mem_reservation: 512m
+    cpus: ${POSTGRES_CPUS:-2.0}
+    cpu_shares: 1536
+
+  redis:
+    mem_limit: ${REDIS_MEM:-1g}
+    mem_reservation: 256m
+    cpus: 0.5
+    cpu_shares: 1024
+    # redis.conf ships `maxmemory 0` — unbounded. A container cap alone is not a
+    # safe bound here: this instance is both cache and processing queue, so an
+    # OOM-kill loses queued work, whereas volatile-lru eviction (already set in
+    # redis.conf) degrades gracefully. valkey-server applies trailing --options
+    # over the config file, so redis.conf itself stays untouched.
+    command:
+      - "valkey-server"
+      - "/usr/local/etc/redis/redis.conf"
+      - "--maxmemory"
+      - "${REDIS_MAXMEMORY:-768mb}"
+
+  memcached:
+    mem_limit: 256m
+    cpus: 0.25
+    cpu_shares: 256
+
+  pgbouncer:
+    mem_limit: 128m
+    cpus: 0.5
+    cpu_shares: 512
+
+  ##############################################################################
+  ## Object storage.
+  ##############################################################################
+
+  seaweedfs:
+    # Above a pure-local instance's needs: tiering and compaction buffer volume
+    # data through this process.
+    mem_limit: ${SEAWEEDFS_MEM:-1g}
+    mem_reservation: 256m
+    cpus: ${SEAWEEDFS_CPUS:-1.5}
+    cpu_shares: 768
+
+  seaweedfs-tier:
+    # volume.tier.compact downloads a whole .dat file to compact it locally.
+    mem_limit: ${SEAWEEDFS_TIER_MEM:-768m}
+    cpus: 0.5
+    cpu_shares: 128
+
+  ##############################################################################
+  ## Web and edge.
+  ##############################################################################
+
+  web:
+    mem_limit: ${WEB_MEM:-2560m}
+    mem_reservation: 768m
+    cpus: ${WEB_CPUS:-3.0}
+    cpu_shares: 2048
+    environment:
+      # Memory scales with the worker count, so WEB_MEM and this must move
+      # together — capping RAM without lowering workers converts slowness into
+      # OOM-kills. The default 3 matches sentry.conf.py:302, so on an 8-core
+      # host this knob exists to turn workers DOWN on a smaller box (or up on a
+      # bigger one), not to correct the shipped value.
+      #
+      # Whether this env var wins is NOT assumed — Sentry passes
+      # SENTRY_WEB_OPTIONS programmatically and those may override it. To tell,
+      # set it to something other than 3 and count:
+      #   docker compose logs web | grep -c 'spawned uWSGI worker'
+      # If the count does not follow this variable, edit sentry.conf.py:302
+      # instead and delete this block.
+      UWSGI_WORKERS: "${WEB_UWSGI_WORKERS:-3}"
+
+  nginx:
+    mem_limit: 128m
+    cpus: 0.5
+    cpu_shares: 512
+
+  relay:
+    mem_limit: ${RELAY_MEM:-1g}
+    mem_reservation: 256m
+    cpus: ${RELAY_CPUS:-2.0}
+    cpu_shares: 1536
+
+  smtp:
+    mem_limit: 128m
+    cpus: 0.25
+    cpu_shares: 128
+
+  ##############################################################################
+  ## Snuba API, symbolicator, task infrastructure.
+  ##############################################################################
+
+  snuba-api:
+    mem_limit: ${SNUBA_API_MEM:-1g}
+    mem_reservation: 256m
+    cpus: ${SNUBA_API_CPUS:-2.0}
+    cpu_shares: 1024
+
+  symbolicator:
+    # Symbolication is bursty and CPU-bound — a wide ceiling so a batch finishes
+    # fast, but a middling share so it yields to web and clickhouse when the box
+    # is saturated.
+    mem_limit: ${SYMBOLICATOR_MEM:-2g}
+    mem_reservation: 256m
+    cpus: ${SYMBOLICATOR_CPUS:-3.0}
+    cpu_shares: 1024
+
+  symbolicator-cleanup: *tier_cron
+
+  taskbroker:
+    mem_limit: 512m
+    mem_reservation: 128m
+    cpus: 0.5
+    cpu_shares: 512
+
+  taskworker:
+    # Scales with SENTRY_TASKWORKER_CONCURRENCY (.env). Raise both together.
+    mem_limit: ${TASKWORKER_MEM:-2g}
+    mem_reservation: 512m
+    cpus: ${TASKWORKER_CPUS:-2.0}
+    cpu_shares: 1024
+
+  launchpad-taskworker:
+    # Scales with LAUNCHPAD_TASKWORKER_CONCURRENCY (.env).
+    mem_limit: 768m
+    cpus: 0.5
+    cpu_shares: 256
+
+  vroom:
+    mem_limit: 512m
+    mem_reservation: 128m
+    cpus: 0.5
+    cpu_shares: 256
+
+  uptime-checker:
+    mem_limit: 384m
+    cpus: 0.5
+    cpu_shares: 256
+
+  sentry-cleanup:
+    # Deliberately NOT in tier_cron. This runs `sentry cleanup --days
+    # $SENTRY_EVENT_RETENTION_DAYS` nightly against a 90-day dataset, so the cap
+    # has to clear its peak, not its idle. An OOM-kill here is silent — cron
+    # container, no healthcheck, restart: unless-stopped — so retention would
+    # stop running while the stack looks healthy and disk fills.
+    mem_limit: ${SENTRY_CLEANUP_MEM:-2g}
+    cpu_shares: 256
+
+  ##############################################################################
+  ## Sentry ingest consumers — tier B.
+  ##############################################################################
+
+  events-consumer: *tier_sentry_consumer
+  attachments-consumer: *tier_sentry_consumer
+  post-process-forwarder-errors: *tier_sentry_consumer
+  post-process-forwarder-transactions: *tier_sentry_consumer
+  post-process-forwarder-issue-platform: *tier_sentry_consumer
+  transactions-consumer: *tier_sentry_consumer
+  metrics-consumer: *tier_sentry_consumer
+  generic-metrics-consumer: *tier_sentry_consumer
+  billing-metrics-consumer: *tier_sentry_consumer
+  ingest-occurrences: *tier_sentry_consumer
+  ingest-monitors: *tier_sentry_consumer
+  ingest-feedback-events: *tier_sentry_consumer
+  process-spans: *tier_sentry_consumer
+  process-segments: *tier_sentry_consumer
+  monitors-clock-tick: *tier_sentry_consumer
+  monitors-clock-tasks: *tier_sentry_consumer
+  uptime-results: *tier_sentry_consumer
+  taskscheduler: *tier_sentry_consumer
+
+  ##############################################################################
+  ## Snuba rust-consumer services — tier C.
+  ##############################################################################
+
+  snuba-errors-consumer: *tier_snuba_rust
+  snuba-outcomes-consumer: *tier_snuba_rust
+  snuba-outcomes-billing-consumer: *tier_snuba_rust
+  snuba-group-attributes-consumer: *tier_snuba_rust
+  snuba-transactions-consumer: *tier_snuba_rust
+  snuba-replays-consumer: *tier_snuba_rust
+  snuba-issue-occurrence-consumer: *tier_snuba_rust
+  snuba-metrics-consumer: *tier_snuba_rust
+  snuba-generic-metrics-distributions-consumer: *tier_snuba_rust
+  snuba-generic-metrics-sets-consumer: *tier_snuba_rust
+  snuba-generic-metrics-counters-consumer: *tier_snuba_rust
+  snuba-generic-metrics-gauges-consumer: *tier_snuba_rust
+  snuba-profiling-profiles-consumer: *tier_snuba_rust
+  snuba-profiling-functions-consumer: *tier_snuba_rust
+  snuba-profiling-profile-chunks-consumer: *tier_snuba_rust
+  snuba-eap-items-consumer: *tier_snuba_rust
+
+  ##############################################################################
+  ## Snuba Python services — tier D.
+  ##############################################################################
+
+  # Not a rust-consumer despite the neighbouring names: this one runs
+  # `accepted-outcomes-consumer`.
+  snuba-outcomes-accepted-consumer: *tier_snuba_python
+
+  snuba-subscription-consumer-events: *tier_snuba_python
+  snuba-subscription-consumer-transactions: *tier_snuba_python
+  snuba-subscription-consumer-metrics: *tier_snuba_python
+  snuba-subscription-consumer-generic-metrics-distributions: *tier_snuba_python
+  snuba-subscription-consumer-generic-metrics-sets: *tier_snuba_python
+  snuba-subscription-consumer-generic-metrics-counters: *tier_snuba_python
+  snuba-subscription-consumer-generic-metrics-gauges: *tier_snuba_python
+  snuba-subscription-consumer-eap-items: *tier_snuba_python
+
+  # Bulk deletes against the errors storage — same peak-vs-idle argument as
+  # sentry-cleanup, more weakly, so it gets headroom over the tier.
+  snuba-replacer:
+    mem_limit: ${SNUBA_REPLACER_MEM:-1g}
+    cpu_shares: 384

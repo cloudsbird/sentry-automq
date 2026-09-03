@@ -199,29 +199,18 @@ services:
   # kafka:9092) but stores stream data in S3-compatible object storage
   # instead of local disk. Local disk only holds a bounded WAL + block cache.
   #
-  # Two storage modes, switched via COMPOSE_PROFILES in .env:
-  #   * MinIO (default): COMPOSE_PROFILES=automq-minio starts the bundled
-  #     minio + mc services below; data lands in the sentry-automq-minio
-  #     volume. Self-contained, no external dependencies.
-  #   * External S3: leave COMPOSE_PROFILES empty and set AUTOMQ_S3_ENDPOINT
-  #     (e.g. Oracle Object Storage / AWS S3). Create the two buckets
-  #     yourself (AutoMQ does not create buckets). Local disk usage drops to
-  #     near zero — the reason to use AutoMQ in the first place.
+  # Storage is always external S3/R2 — set AUTOMQ_S3_ENDPOINT in .env and
+  # create the two buckets yourself first. AutoMQ does NOT create buckets and
+  # fails with NoSuchBucketException if they are missing.
   kafka:
     <<: *restart_policy
     image: "automqinc/automq:1.7.2"
     stop_grace_period: 1m
-    depends_on:
-      minio:
-        condition: service_healthy
-        required: false
-      mc:
-        condition: service_completed_successfully
-        required: false
     environment:
-      # S3 credentials are shared by MinIO (when enabled) and AutoMQ.
-      KAFKA_S3_ACCESS_KEY: "${AUTOMQ_S3_ACCESS_KEY:-minioadmin}"
-      KAFKA_S3_SECRET_KEY: "${AUTOMQ_S3_SECRET_KEY:-minioadmin}"
+      # Required — no default. A placeholder here would surface as an opaque
+      # S3 auth failure at broker startup rather than a missing-config error.
+      KAFKA_S3_ACCESS_KEY: "${AUTOMQ_S3_ACCESS_KEY:?set AUTOMQ_S3_ACCESS_KEY in .env}"
+      KAFKA_S3_SECRET_KEY: "${AUTOMQ_S3_SECRET_KEY:?set AUTOMQ_S3_SECRET_KEY in .env}"
       KAFKA_HEAP_OPTS: "${AUTOMQ_HEAP_OPTS:--Xms1g -Xmx2g -XX:MetaspaceSize=96m -XX:MaxDirectMemorySize=1G}"
       # Generate a fresh one with:
       #   docker run --rm automqinc/automq:1.7.2 /bin/bash -c "/opt/automq/kafka/bin/kafka-storage.sh random-uuid"
@@ -238,9 +227,9 @@ services:
         --override controller.quorum.bootstrap.servers=kafka:9093 \
         --override advertised.listeners=PLAINTEXT://kafka:9092 \
         --override message.max.bytes=50000000 \
-        --override s3.data.buckets='0@s3://${AUTOMQ_S3_DATA_BUCKET:-automq-data}?region=${AUTOMQ_S3_REGION:-us-east-1}&endpoint=${AUTOMQ_S3_ENDPOINT:-http://minio:9000}&pathStyle=true' \
-        --override s3.ops.buckets='1@s3://${AUTOMQ_S3_OPS_BUCKET:-automq-ops}?region=${AUTOMQ_S3_REGION:-us-east-1}&endpoint=${AUTOMQ_S3_ENDPOINT:-http://minio:9000}&pathStyle=true' \
-        --override s3.wal.path='0@s3://${AUTOMQ_S3_DATA_BUCKET:-automq-data}?region=${AUTOMQ_S3_REGION:-us-east-1}&endpoint=${AUTOMQ_S3_ENDPOINT:-http://minio:9000}&pathStyle=true'
+        --override s3.data.buckets='0@s3://${AUTOMQ_S3_DATA_BUCKET:-automq-data}?region=${AUTOMQ_S3_REGION:-auto}&endpoint=${AUTOMQ_S3_ENDPOINT:?set AUTOMQ_S3_ENDPOINT in .env}&pathStyle=true' \
+        --override s3.ops.buckets='1@s3://${AUTOMQ_S3_OPS_BUCKET:-automq-ops}?region=${AUTOMQ_S3_REGION:-auto}&endpoint=${AUTOMQ_S3_ENDPOINT:?set AUTOMQ_S3_ENDPOINT in .env}&pathStyle=true' \
+        --override s3.wal.path='0@s3://${AUTOMQ_S3_DATA_BUCKET:-automq-data}?region=${AUTOMQ_S3_REGION:-auto}&endpoint=${AUTOMQ_S3_ENDPOINT:?set AUTOMQ_S3_ENDPOINT in .env}&pathStyle=true'
     healthcheck:
       <<: *healthcheck_defaults
       # bash /dev/tcp — the AutoMQ image has no netcat.
@@ -249,39 +238,6 @@ services:
       timeout: 10s
       retries: 30
 
-  # MinIO: local S3-compatible storage used when COMPOSE_PROFILES=automq-minio.
-  # Skipped entirely in external-S3 mode.
-  minio:
-    <<: *restart_policy
-    image: "minio/minio:RELEASE.2025-05-24T17-08-30Z"
-    profiles: ["automq-minio"]
-    environment:
-      MINIO_ROOT_USER: "${AUTOMQ_S3_ACCESS_KEY:-minioadmin}"
-      MINIO_ROOT_PASSWORD: "${AUTOMQ_S3_SECRET_KEY:-minioadmin}"
-    command: ["server", "/data", "--console-address", ":9001"]
-    volumes:
-      - "sentry-automq-minio:/data"
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-
-  # One-shot bucket provisioning. AutoMQ does not create buckets itself, and
-  # fails hard with NoSuchBucketException if they are missing.
-  mc:
-    <<: *restart_policy
-    image: "minio/mc:RELEASE.2025-05-21T01-59-54Z"
-    profiles: ["automq-minio"]
-    depends_on:
-      minio:
-        condition: service_healthy
-    entrypoint: >
-      /bin/sh -c "
-      until (/usr/bin/mc alias set minio http://minio:9000 $${AUTOMQ_S3_ACCESS_KEY:-minioadmin} $${AUTOMQ_S3_SECRET_KEY:-minioadmin}) do sleep 1; done;
-      /usr/bin/mc mb --ignore-existing minio/$${AUTOMQ_S3_DATA_BUCKET:-automq-data};
-      /usr/bin/mc mb --ignore-existing minio/$${AUTOMQ_S3_OPS_BUCKET:-automq-ops};
-      "
   clickhouse:
     <<: [*restart_policy, *pull_policy]
     image: clickhouse-self-hosted-local
@@ -337,10 +293,32 @@ services:
         -webdav=false
     environment:
       <<: *force_no_proxy
+      # Credentials for SeaweedFS's OWN S3 gateway (what Sentry authenticates
+      # to at seaweedfs:8333). Unrelated to R2 — see the warning below.
       AWS_ACCESS_KEY_ID: sentry
       AWS_SECRET_ACCESS_KEY: sentry
+      # Cloud tier target. SeaweedFS maps config keys to env vars as WEED_ plus
+      # the dotted path with dots replaced by underscores, so these override
+      # [storage.backend.s3.r2] in seaweedfs/master.toml and keep credentials
+      # out of the committed file.
+      #
+      # These MUST be set. If the key in master.toml were left empty, the AWS
+      # SDK credential chain would fall through to the AWS_ACCESS_KEY_ID above
+      # and present "sentry" to R2, failing with an opaque auth error.
+      WEED_STORAGE_BACKEND_S3_R2_AWS_ACCESS_KEY_ID: "${R2_ACCESS_KEY_ID:?set R2_ACCESS_KEY_ID in .env}"
+      WEED_STORAGE_BACKEND_S3_R2_AWS_SECRET_ACCESS_KEY: "${R2_SECRET_ACCESS_KEY:?set R2_SECRET_ACCESS_KEY in .env}"
+      WEED_STORAGE_BACKEND_S3_R2_ENDPOINT: "${R2_ENDPOINT:?set R2_ENDPOINT in .env}"
+      WEED_STORAGE_BACKEND_S3_R2_BUCKET: "${R2_TIER_BUCKET:-sentry-seaweedfs-tier}"
+      # R2 only accepts "auto" (empty and us-east-1 alias to it).
+      WEED_STORAGE_BACKEND_S3_R2_REGION: "${R2_REGION:-auto}"
+      # R2 has no infrequent-access class; STANDARD_IA is rejected.
+      WEED_STORAGE_BACKEND_S3_R2_STORAGE_CLASS: "STANDARD"
     volumes:
       - "sentry-seaweedfs:/data"
+      - type: bind
+        read_only: true
+        source: ./seaweedfs/master.toml
+        target: /etc/seaweedfs/master.toml
     healthcheck:
       test: [
           "CMD-SHELL",
@@ -353,6 +331,38 @@ services:
       timeout: 20s
       retries: 5
       start_period: 60s
+
+  # Cloud tiering driver for seaweedfs. SeaweedFS does not tier on its own —
+  # it needs `volume.tier.upload` run periodically from `weed shell`. Upstream
+  # now recommends the admin script plugin worker for this, but that is two more
+  # containers (`weed admin` + `weed worker`); this loop is the same commands
+  # with none of the footprint.
+  #
+  # volume.tier.compact is not optional: deleted files do NOT reclaim space in
+  # object storage, so without it R2 usage grows forever while local disk
+  # shrinks — and Sentry's retention deletes from the nodestore continuously.
+  # Compaction downloads a whole .dat locally to rewrite it, so keep the default
+  # volume size and leave disk headroom for one volume.
+  #
+  # Only sealed (full, quiet) volumes move. Active volumes stay entirely local,
+  # so this bounds long-term growth rather than shrinking the working set.
+  seaweedfs-tier:
+    <<: *restart_policy
+    image: "chrislusf/seaweedfs:4.29_large_disk@sha256:e5ca7cc6b61cf5d89a5f85821e0cf115a9765e2d1f27223cbb7722c7837c024e"
+    entrypoint: "/bin/sh"
+    command:
+      - "-c"
+      - |
+        while true; do
+          sleep ${SEAWEEDFS_TIER_INTERVAL:-21600}
+          echo "lock; \
+        volume.tier.upload -dest s3.r2 -fullPercent=${SEAWEEDFS_TIER_FULL_PERCENT:-95} -quietFor=${SEAWEEDFS_TIER_QUIET_FOR:-24h}; \
+        volume.tier.compact -collection=\".*\" -garbageThreshold=${SEAWEEDFS_TIER_GARBAGE_THRESHOLD:-0.3}; \
+        unlock" | weed shell -master=seaweedfs:9333
+        done
+    depends_on:
+      seaweedfs:
+        <<: *depends_on-healthy
   snuba-api:
     <<: *snuba_defaults
     volumes:
@@ -855,8 +865,6 @@ volumes:
   sentry-data:
   sentry-postgres:
   sentry-redis:
-  # AutoMQ stream data when using the bundled MinIO (COMPOSE_PROFILES=automq-minio).
-  sentry-automq-minio:
   sentry-clickhouse:
   sentry-seaweedfs:
   # The volume stores cached version of debug symbols, source maps etc. Upon

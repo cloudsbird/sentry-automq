@@ -1,0 +1,44 @@
+# SeaweedFS master config — cloud tiering to Cloudflare R2 / S3.
+#
+# Bind-mounted to /etc/seaweedfs/master.toml, the last of the three paths
+# SeaweedFS searches (./master.toml, $HOME/.seaweedfs/master.toml, then this).
+#
+# Sealed (full, quiet) volumes are pushed to R2 by the seaweedfs-tier sidecar
+# and stay readable through SeaweedFS — a read landing on a tiered volume
+# proxies to R2. Active volumes stay entirely local, so this bounds long-term
+# disk growth rather than shrinking the working set.
+#
+# Every value below is overridden from .env via SeaweedFS's environment
+# mapping: a config key becomes WEED_ + the dotted path with dots replaced by
+# underscores. So [storage.backend.s3.r2] aws_access_key_id is set by
+# WEED_STORAGE_BACKEND_S3_R2_AWS_ACCESS_KEY_ID. The keys must still be present
+# here for the backend to be registered; treat the values as placeholders.
+
+[storage.backend]
+  [storage.backend.s3.r2]
+  enabled = true
+
+  # Deliberately NOT left empty.
+  #
+  # The scaffold comments say an empty key "loads from the shared credentials
+  # file" — but this container already sets AWS_ACCESS_KEY_ID/SECRET to
+  # "sentry" for its own S3 gateway. An empty value here lets the AWS SDK
+  # credential chain pick those up and present them to R2, which fails with an
+  # opaque auth error that looks nothing like a config mistake. Always set
+  # these explicitly, via the WEED_… env vars in .env.
+  aws_access_key_id = "unset"
+  aws_secret_access_key = "unset"
+
+  # R2 requires "auto". Empty and "us-east-1" alias to it; nothing else does —
+  # in particular the upstream scaffold's "us-east-2" will not work.
+  region = "auto"
+
+  bucket = "sentry-seaweedfs-tier"
+  endpoint = "https://ACCOUNT_ID.r2.cloudflarestorage.com"
+
+  # R2 has no infrequent-access class. The upstream scaffold defaults to
+  # STANDARD_IA, which R2 rejects.
+  storage_class = "STANDARD"
+
+  # Default is true, which R2 accepts. Listed for clarity only.
+  force_path_style = "true"
